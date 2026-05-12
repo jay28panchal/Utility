@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<USAGE
+Usage:
+  gwscp get <gateway-mac> [gateway-src-path|file-number] [local-dst-path]
+  gwscp put <gateway-mac> <local-src-path> [gateway-dst-path]
+
+Examples:
+  gwscp get 7373F7AB50E7 /root/7373F7AB50E7_270426_1150.log ~/Desktop/
+  gwscp get 7373F7AB50E7
+  gwscp get 7373F7AB50E7 2
+  gwscp put 7373F7AB50E7 ~/Desktop/new.conf /root/
+USAGE
+}
+
+if [[ $# -lt 2 ]]; then
+  usage
+  exit 1
+fi
+
+ACTION="$1"
+MAC_RAW="$2"
+SRC="${3:-}"
+DST="${4:-}"
+
+if [[ "$ACTION" != "get" && "$ACTION" != "put" ]]; then
+  echo "Error: action must be 'get' or 'put'."
+  usage
+  exit 1
+fi
+
+if [[ "$ACTION" == "put" && -z "$SRC" ]]; then
+  echo "Error: put requires a local source path."
+  usage
+  exit 1
+fi
+
+MAC="$(echo "$MAC_RAW" | tr '[:upper:]' '[:lower:]' | tr -d ':')"
+if [[ ! "$MAC" =~ ^[0-9a-f]{12}$ ]]; then
+  echo "Error: MAC must be 12 hex characters (optionally with ':')."
+  exit 1
+fi
+
+STARGATE_USER="${STARGATE_USER:-ubuntu}"
+STARGATE_HOST="${STARGATE_HOST:-stargate.ilumisolutions.net}"
+SSH_KEY="${STARGATE_KEY:-$HOME/.ssh/stargate_development.pem}"
+TUNNEL_GET_PORT="${TUNNEL_GET_PORT:-/usr/bin/get_port_number.sh}"
+GATEWAY_USER="${GATEWAY_USER:-root}"
+
+if [[ ! -f "$SSH_KEY" ]]; then
+  echo "Error: SSH key not found at $SSH_KEY"
+  exit 1
+fi
+
+if ! command -v sshpass >/dev/null 2>&1; then
+  echo "Error: sshpass is required locally. Install with: sudo apt install -y sshpass"
+  exit 1
+fi
+
+if ! command -v pv >/dev/null 2>&1; then
+  echo "Error: pv is required for live progress/ETA. Install with: sudo apt install -y pv"
+  exit 1
+fi
+
+TUNNEL_PORT="$(ssh \
+  -i "$SSH_KEY" \
+  -o BatchMode=yes \
+  -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null \
+  -o LogLevel=ERROR \
+  "$STARGATE_USER@$STARGATE_HOST" \
+  "$TUNNEL_GET_PORT $MAC return_from_already_exist" 2>/dev/null || true)"
+
+if [[ ! "$TUNNEL_PORT" =~ ^[0-9]+$ ]] || [[ "$TUNNEL_PORT" == "0" ]]; then
+  echo "Error: Could not resolve tunnel port for MAC $MAC"
+  exit 1
+fi
+
+if [[ -z "${GW_ROOT_PASS:-}" ]]; then
+  read -r -s -p "Gateway root password: " GW_ROOT_PASS
+  echo
+fi
+
+if [[ -z "$GW_ROOT_PASS" ]]; then
+  echo "Error: Empty gateway password."
+  exit 1
+fi
+
+PROXY_CMD="ssh -i $SSH_KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ServerAliveInterval=30 -o ServerAliveCountMax=3 $STARGATE_USER@$STARGATE_HOST -W 127.0.0.1:$TUNNEL_PORT"
+
+SSH_OPTS=(
+  -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null
+  -o LogLevel=ERROR
+  -o HostKeyAlgorithms=+ssh-rsa
+  -o PubkeyAcceptedAlgorithms=+ssh-rsa
+  -o ServerAliveInterval=30
+  -o ServerAliveCountMax=3
+  -o "ProxyCommand=$PROXY_CMD"
+)
+
+quote_remote() {
+  printf "'%s'" "${1//\'/\'\"\'\"\'}"
+}
+
+gateway_ssh() {
+  env SSHPASS="$GW_ROOT_PASS" sshpass -e ssh "${SSH_OPTS[@]}" "$GATEWAY_USER@dummy-host" "$1"
+}
+
+get_root_file_list() {
+  gateway_ssh 'for f in /root/*; do [ -f "$f" ] && basename "$f"; done' | sed '/^$/d' | sort
+}
+
+print_stats() {
+  local bytes="$1"
+  local elapsed="$2"
+  local avg_bps
+  if [[ "$elapsed" -lt 1 ]]; then
+    elapsed=1
+  fi
+  avg_bps=$((bytes / elapsed))
+  echo "Transfer complete: ${bytes} bytes in ${elapsed}s (avg ${avg_bps} B/s)"
+}
+
+if [[ "$ACTION" == "get" ]]; then
+  if [[ -z "$SRC" ]] || [[ "$SRC" =~ ^[0-9]+$ ]]; then
+    mapfile -t ROOT_FILES < <(get_root_file_list)
+    if [[ "${#ROOT_FILES[@]}" -eq 0 ]]; then
+      echo "Error: No regular files found in /root on gateway."
+      exit 1
+    fi
+
+    echo "Gateway /root files:"
+    for i in "${!ROOT_FILES[@]}"; do
+      printf "%2d) %s\n" "$((i + 1))" "${ROOT_FILES[$i]}"
+    done
+
+    if [[ -z "$SRC" ]]; then
+      read -r -p "Select file number to download: " SEL
+    else
+      SEL="$SRC"
+    fi
+
+    if [[ ! "$SEL" =~ ^[0-9]+$ ]] || [[ "$SEL" -lt 1 ]] || [[ "$SEL" -gt "${#ROOT_FILES[@]}" ]]; then
+      echo "Error: invalid selection '$SEL'."
+      exit 1
+    fi
+
+    SRC="/root/${ROOT_FILES[$((SEL - 1))]}"
+    if [[ -z "$DST" ]]; then
+      DEST_PATH="$HOME/Documents/"
+    else
+      DEST_PATH="$DST"
+    fi
+  else
+    DEST_PATH="${DST:-.}"
+  fi
+
+  START_TS="$(date +%s)"
+  SRC_Q="$(quote_remote "$SRC")"
+  REMOTE_SIZE="$(gateway_ssh "wc -c < $SRC_Q" 2>/dev/null | tr -d '[:space:]' || true)"
+
+  if [[ -d "$DEST_PATH" ]]; then
+    DEST_FILE="$DEST_PATH/$(basename "$SRC")"
+  else
+    DEST_FILE="$DEST_PATH"
+  fi
+
+  if [[ "$REMOTE_SIZE" =~ ^[0-9]+$ ]]; then
+    gateway_ssh "cat $SRC_Q" | pv -f -p -t -e -r -a -b -s "$REMOTE_SIZE" > "$DEST_FILE"
+  else
+    gateway_ssh "cat $SRC_Q" | pv -f -t -r -a -b > "$DEST_FILE"
+  fi
+
+  END_TS="$(date +%s)"
+  if [[ -f "$DEST_FILE" ]]; then
+    BYTES_DONE="$(wc -c < "$DEST_FILE" | tr -d '[:space:]')"
+    print_stats "$BYTES_DONE" "$((END_TS - START_TS))"
+  fi
+else
+  DEST_PATH="${DST:-/root/}"
+  if [[ ! -f "$SRC" ]]; then
+    echo "Error: local source file not found: $SRC"
+    exit 1
+  fi
+
+  START_TS="$(date +%s)"
+  SRC_SIZE="$(wc -c < "$SRC" | tr -d '[:space:]')"
+
+  if [[ "$DEST_PATH" == */ ]]; then
+    REMOTE_DEST="${DEST_PATH}$(basename "$SRC")"
+  else
+    REMOTE_DEST="$DEST_PATH"
+  fi
+  REMOTE_DEST_Q="$(quote_remote "$REMOTE_DEST")"
+
+  pv -f -p -t -e -r -a -b -s "$SRC_SIZE" "$SRC" | gateway_ssh "cat > $REMOTE_DEST_Q"
+
+  END_TS="$(date +%s)"
+  print_stats "$SRC_SIZE" "$((END_TS - START_TS))"
+fi

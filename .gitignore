@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.log
+*.xlsx
+*.xls
+*.zip
+*.tar
+*.tar.gz
+*.bin
+*.hex
+.venv/
+venv/

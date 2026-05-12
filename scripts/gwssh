@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+  echo "Usage: gwssh <gateway-mac>"
+  echo "Example: gwssh 7373F7AB50E7"
+  exit 1
+fi
+
+MAC_RAW="$1"
+MAC="$(echo "$MAC_RAW" | tr '[:upper:]' '[:lower:]' | tr -d ':')"
+
+if [[ ! "$MAC" =~ ^[0-9a-f]{12}$ ]]; then
+  echo "Error: MAC must be 12 hex characters (optionally with ':')."
+  exit 1
+fi
+
+STARGATE_USER="${STARGATE_USER:-ubuntu}"
+STARGATE_HOST="${STARGATE_HOST:-stargate.ilumisolutions.net}"
+SSH_KEY="${STARGATE_KEY:-$HOME/.ssh/stargate_development.pem}"
+TUNNEL_GET_PORT="${TUNNEL_GET_PORT:-/usr/bin/get_port_number.sh}"
+GATEWAY_USER="${GATEWAY_USER:-root}"
+
+if [[ ! -f "$SSH_KEY" ]]; then
+  echo "Error: SSH key not found at $SSH_KEY"
+  exit 1
+fi
+
+if ! command -v sshpass >/dev/null 2>&1; then
+  echo "Error: sshpass is required locally. Install with: sudo apt install -y sshpass"
+  exit 1
+fi
+
+TUNNEL_PORT="$(ssh \
+  -i "$SSH_KEY" \
+  -o BatchMode=yes \
+  -o StrictHostKeyChecking=no \
+  "$STARGATE_USER@$STARGATE_HOST" \
+  "$TUNNEL_GET_PORT $MAC return_from_already_exist" 2>/dev/null || true)"
+
+if [[ ! "$TUNNEL_PORT" =~ ^[0-9]+$ ]] || [[ "$TUNNEL_PORT" == "0" ]]; then
+  echo "Error: Could not resolve tunnel port for MAC $MAC"
+  exit 1
+fi
+
+if [[ -z "${GW_ROOT_PASS:-}" ]]; then
+  read -r -s -p "Gateway root password: " GW_ROOT_PASS
+  echo
+fi
+
+if [[ -z "$GW_ROOT_PASS" ]]; then
+  echo "Error: Empty gateway password."
+  exit 1
+fi
+
+exec env SSHPASS="$GW_ROOT_PASS" sshpass -e ssh -tt \
+  -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null \
+  -o HostKeyAlgorithms=+ssh-rsa \
+  -o PubkeyAcceptedAlgorithms=+ssh-rsa \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -o ProxyCommand="ssh -i $SSH_KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ServerAliveCountMax=3 $STARGATE_USER@$STARGATE_HOST -W 127.0.0.1:$TUNNEL_PORT" \
+  "$GATEWAY_USER@dummy-host"
